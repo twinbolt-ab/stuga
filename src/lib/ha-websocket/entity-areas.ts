@@ -2,7 +2,10 @@ import type { EntityRegistryEntry } from '@/types/ha'
 import type { HAWebSocketState } from './types'
 
 /** An entity's own area wins, then its device's, then the parent device's (HA 2026.9+). */
-function resolveAreaId(state: HAWebSocketState, entry: EntityRegistryEntry): string | undefined {
+export function resolveAreaId(
+  state: HAWebSocketState,
+  entry: EntityRegistryEntry
+): string | undefined {
   if (entry.area_id) return entry.area_id
   const device = entry.device_id ? state.deviceRegistry.get(entry.device_id) : undefined
   if (device?.area_id) return device.area_id

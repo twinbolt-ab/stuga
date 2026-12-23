@@ -445,7 +445,10 @@
   "errors": {
     "saveFailed": "Failed to save changes",
     "deleteFailed": "Failed to delete",
-    "updateFailed": "Failed to update"
+    "updateFailed": "Failed to update",
+    "withReason": "{message}: {reason}",
+    "notAdmin": "your Home Assistant user must be an administrator",
+    "noConnection": "no connection to Home Assistant"
   },
   "demo": {
     "banner": "You're exploring with sample data",

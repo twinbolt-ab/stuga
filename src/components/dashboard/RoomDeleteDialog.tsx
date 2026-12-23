@@ -9,6 +9,7 @@ import { useToast } from '@/providers/ToastProvider'
 import { t, interpolate } from '@/lib/i18n'
 import { updateEntity, deleteArea } from '@/lib/ha-websocket'
 import { logger } from '@/lib/logger'
+import { withHAReason } from '@/lib/ha-error-message'
 import type { RoomWithDevices, HAFloor } from '@/types/ha'
 
 interface RoomDeleteDialogProps {
@@ -120,7 +121,7 @@ function RoomDeleteDialogContent({
       onClose()
     } catch (error) {
       logger.error('RoomDelete', 'Failed to delete room:', error)
-      showError(t.errors.deleteFailed)
+      showError(withHAReason(t.errors.deleteFailed, error))
       setIsDeleting(false)
     }
   }

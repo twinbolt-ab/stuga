@@ -284,3 +284,65 @@ describe('connection', () => {
     expect(ws.isConnected()).toBe(true)
   })
 })
+
+describe('moving an entity to another room', () => {
+  const updates = (kind: string) =>
+    ha.received
+      .filter((message) => message.type === `config/${kind}_registry/update`)
+      .map(({ id: _id, type: _type, ...fields }) => fields)
+
+  it('moves the device when the entity has no name of its own', async () => {
+    Object.assign(ha.find('entity', 'light.a'), { name: null, original_name: null })
+    await connect()
+    await Promise.all([
+      ws.updateEntity('light.a', { name: null, icon: null, area_id: 'hall' }),
+      settle(),
+    ])
+    expect(updates('device')).toEqual([{ device_id: 'strip', area_id: 'hall' }])
+    expect(updates('entity')).toEqual([{ entity_id: 'light.a', name: null, icon: null }])
+    expect(areaOf('light.a')).toBe('Hall')
+  })
+
+  it('clears a leftover room on such an entity, so it follows the device', async () => {
+    Object.assign(ha.find('entity', 'light.a'), { original_name: null, area_id: 'hall' })
+    await connect()
+    await Promise.all([ws.updateEntity('light.a', { area_id: 'kitchen' }), settle()])
+    expect(updates('entity')).toEqual([{ entity_id: 'light.a', area_id: null }])
+    expect(areaOf('light.a')).toBe('Kitchen')
+  })
+
+  it('moves only the entity when it has a name of its own', async () => {
+    Object.assign(ha.find('entity', 'light.a'), { original_name: 'Left lamp' })
+    await connect()
+    await Promise.all([ws.updateEntity('light.a', { area_id: 'hall' }), settle()])
+    expect(updates('device')).toEqual([])
+    expect(updates('entity')).toEqual([{ entity_id: 'light.a', area_id: 'hall' }])
+    expect(areaOf('light.a')).toBe('Hall')
+  })
+
+  it.each([null, 'Left lamp'])(
+    'does not write an unchanged room (original name %s)',
+    async (original_name) => {
+      Object.assign(ha.find('entity', 'light.a'), { original_name })
+      await connect()
+      await Promise.all([
+        ws.updateEntity('light.a', { icon: 'mdi:lamp', area_id: 'kitchen' }),
+        settle(),
+      ])
+      expect(updates('device')).toEqual([])
+      expect(updates('entity')).toEqual([{ entity_id: 'light.a', icon: 'mdi:lamp' }])
+    }
+  )
+
+  it('changes nothing else when HA refuses to move the device', async () => {
+    await connect()
+    ha.failures.set('config/device_registry/update', 'unauthorized')
+    const result = expect(
+      ws.updateEntity('light.a', { icon: 'mdi:lamp', area_id: 'hall' })
+    ).rejects.toMatchObject({ code: 'unauthorized' })
+    await settle()
+    await result
+    expect(updates('entity')).toEqual([])
+    expect(areaOf('light.a')).toBe('Kitchen')
+  })
+})

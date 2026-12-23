@@ -24,6 +24,7 @@ import {
 import { useSettings } from '@/lib/hooks/useSettings'
 import { isEntityFavorite, toggleEntityFavorite } from '@/lib/hooks/useFavorites'
 import { logger } from '@/lib/logger'
+import { withHAReason } from '@/lib/ha-error-message'
 import { logDeviceEdit } from '@/lib/analytics'
 import type { HAEntity, RoomWithDevices } from '@/types/ha'
 
@@ -157,7 +158,7 @@ export function DeviceEditModal({ device, rooms, onClose, onDeviceHidden }: Devi
       onClose()
     } catch (error) {
       logger.error('DeviceEdit', 'Failed to update device:', error)
-      showError(t.errors.saveFailed)
+      showError(withHAReason(t.errors.saveFailed, error))
     } finally {
       setIsSaving(false)
     }
@@ -175,7 +176,7 @@ export function DeviceEditModal({ device, rooms, onClose, onDeviceHidden }: Devi
       onClose()
     } catch (error) {
       logger.error('DeviceEdit', 'Failed to delete scene:', error)
-      showError(t.errors.deleteFailed)
+      showError(withHAReason(t.errors.deleteFailed, error))
       setIsDeleting(false)
     }
   }
