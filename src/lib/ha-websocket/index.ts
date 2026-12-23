@@ -53,8 +53,7 @@ function handleMessage(message: WebSocketMessage): void {
       state.isInitialConnection = false // Successful connection, future failures are reconnects
       state.lastDiagnostic = null // Clear any previous diagnostic
       router.notifyConnectionHandlers(state, true)
-      registry.subscribeToStateChanges(state)
-      registry.fetchAllRegistries(state)
+      registry.startSync(state)
       // Set user context for crash reporting (counts may be 0 initially, updated later)
       conn.setConnectionContext(state)
       // Log analytics event
@@ -63,7 +62,7 @@ function handleMessage(message: WebSocketMessage): void {
         getConnectionType(httpUrl),
         state.useOAuth ? 'oauth' : 'token',
         state.entities?.size,
-        state.areas?.size
+        state.areaRegistry?.size
       )
       break
     }
@@ -77,7 +76,7 @@ function handleMessage(message: WebSocketMessage): void {
         state.useOAuth ? 'oauth' : 'token',
         'auth_invalid'
       )
-      conn.disconnect(state)
+      conn.handleAuthRejected(state)
       break
     }
 
@@ -94,15 +93,14 @@ function handleMessage(message: WebSocketMessage): void {
           message.error
         )
       }
-      if (message.success && message.id) {
-        registry.handleRegistryResult(state, message.id, message.result)
-      }
       break
 
     case 'event':
       if (message.event?.event_type === 'state_changed') {
         const { entity_id, new_state } = message.event.data
         registry.handleStateChange(state, entity_id, new_state)
+      } else if (message.event) {
+        registry.handleRegistryEvent(state, message.event.event_type)
       }
       break
   }
@@ -213,10 +211,10 @@ export const deleteFloor = (floorId: string) => floorSvc.deleteFloor(state, floo
 
 // Labels (for cleanup operations)
 export const deleteLabel = (labelId: string) => labelSvc.deleteLabel(state, labelId)
-export const updateAreaLabels = (areaId: string, labels: string[]) =>
-  areaSvc.updateAreaLabels(state, areaId, labels)
-export const updateEntityLabels = (entityId: string, labels: string[]) =>
-  entitySvc.updateEntityLabels(state, entityId, labels)
+export const removeAreaLabels = (areaId: string, labelIds: ReadonlySet<string>) =>
+  labelSvc.removeLabels(state, { kind: 'area', id: areaId }, labelIds)
+export const removeEntityLabels = (entityId: string, labelIds: ReadonlySet<string>) =>
+  labelSvc.removeLabels(state, { kind: 'entity', id: entityId }, labelIds)
 
 // Favorites
 export const hasFavorites = () => favoritesSvc.hasFavorites(state)

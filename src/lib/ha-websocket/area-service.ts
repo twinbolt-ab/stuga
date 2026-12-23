@@ -1,9 +1,10 @@
-import type { AreaRegistryEntry, HALabel as _HALabel } from '@/types/ha'
-import { isHALabel, isAreaRegistryEntry } from '@/types/ha'
+import type { AreaRegistryEntry } from '@/types/ha'
+import { isAreaRegistryEntry } from '@/types/ha'
 import type { HAWebSocketState } from './types'
-import { send, getNextMessageId } from './connection'
-import { registerCallback, notifyMessageHandlers, notifyRegistryHandlers } from './message-router'
-import { applyAreasToEntities } from './registry-manager'
+import { ensureLabel, updateLabels, withoutLabels } from './label-store'
+import { notifyMessageHandlers, notifyRegistryHandlers } from './message-router'
+import { rebuildEntityAreas } from './entity-areas'
+import { request } from './request'
 import {
   ROOM_ORDER_LABEL_PREFIX,
   TEMPERATURE_SENSOR_LABEL_PREFIX,
@@ -48,167 +49,38 @@ export function getAreaTemperatureSensor(
   return undefined
 }
 
-/** Returns existing label ID or creates a new one in HA's label registry. */
-async function ensureOrderLabel(
-  state: HAWebSocketState,
-  prefix: string,
-  order: number
-): Promise<string> {
-  const paddedOrder = order.toString().padStart(2, '0')
-  const labelName = `${prefix}${paddedOrder}`
-
-  // Check if label already exists
-  for (const [labelId, label] of state.labels) {
-    if (label.name === labelName) {
-      return labelId
-    }
-  }
-
-  // Create new label
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success, result) => {
-      if (success && isHALabel(result)) {
-        state.labels.set(result.label_id, result)
-        resolve(result.label_id)
-      } else {
-        reject(new Error('Failed to create label'))
-      }
-    })
-    send(state, {
-      id: msgId,
-      type: 'config/label_registry/create',
-      name: labelName,
-    })
-  })
-}
-
 export async function setAreaOrder(
   state: HAWebSocketState,
   areaId: string,
   order: number
 ): Promise<void> {
-  const area = state.areaRegistry.get(areaId)
-  if (!area) return
+  if (!state.areaRegistry.has(areaId)) return
 
-  // Get existing non-order labels
-  const existingLabels = (area.labels || []).filter((labelId) => {
-    const label = state.labels.get(labelId)
-    return !label?.name.startsWith(ROOM_ORDER_LABEL_PREFIX)
-  })
-
-  // Get or create the order label
-  const orderLabelId = await ensureOrderLabel(state, ROOM_ORDER_LABEL_PREFIX, order)
-
-  // Update area with new labels
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success) => {
-      if (success) {
-        // Update local registry
-        area.labels = [...existingLabels, orderLabelId]
-        notifyRegistryHandlers(state)
-        resolve()
-      } else {
-        reject(new Error('Failed to update area labels'))
-      }
-    })
-    send(state, {
-      id: msgId,
-      type: 'config/area_registry/update',
-      area_id: areaId,
-      labels: [...existingLabels, orderLabelId],
-    })
-  })
+  const orderLabelId = await ensureLabel(
+    state,
+    `${ROOM_ORDER_LABEL_PREFIX}${order.toString().padStart(2, '0')}`
+  )
+  await updateLabels(state, { kind: 'area', id: areaId }, (current) => [
+    ...withoutLabels(state, current, (name) => name.startsWith(ROOM_ORDER_LABEL_PREFIX)),
+    orderLabelId,
+  ])
 }
 
+/** Pass null to clear the selected sensor. */
 export async function setAreaTemperatureSensor(
   state: HAWebSocketState,
   areaId: string,
   sensorEntityId: string | null
 ): Promise<void> {
-  const area = state.areaRegistry.get(areaId)
-  if (!area) return
+  if (!state.areaRegistry.has(areaId)) return
 
-  // Get existing labels, filtering out any existing temperature sensor labels
-  const existingLabels = (area.labels || []).filter((labelId) => {
-    const label = state.labels.get(labelId)
-    return !label?.name.startsWith(TEMPERATURE_SENSOR_LABEL_PREFIX)
-  })
-
-  // If clearing the sensor, just update with existing labels (minus temp label)
-  if (!sensorEntityId) {
-    return new Promise((resolve, reject) => {
-      const msgId = getNextMessageId(state)
-      registerCallback(state, msgId, (success) => {
-        if (success) {
-          area.labels = existingLabels
-          notifyRegistryHandlers(state)
-          resolve()
-        } else {
-          reject(new Error('Failed to update area labels'))
-        }
-      })
-      send(state, {
-        id: msgId,
-        type: 'config/area_registry/update',
-        area_id: areaId,
-        labels: existingLabels,
-      })
-    })
-  }
-
-  // Create or get the sensor label
-  const labelName = `${TEMPERATURE_SENSOR_LABEL_PREFIX}${sensorEntityId}`
-  let sensorLabelId: string | undefined
-
-  // Check if label already exists
-  for (const [labelId, label] of state.labels) {
-    if (label.name === labelName) {
-      sensorLabelId = labelId
-      break
-    }
-  }
-
-  // Create label if it doesn't exist
-  if (!sensorLabelId) {
-    sensorLabelId = await new Promise<string>((resolve, reject) => {
-      const msgId = getNextMessageId(state)
-      registerCallback(state, msgId, (success, result) => {
-        if (success && isHALabel(result)) {
-          state.labels.set(result.label_id, result)
-          resolve(result.label_id)
-        } else {
-          reject(new Error('Failed to create label'))
-        }
-      })
-      send(state, {
-        id: msgId,
-        type: 'config/label_registry/create',
-        name: labelName,
-      })
-    })
-  }
-
-  // Update area with new labels
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success) => {
-      if (success) {
-        area.labels = [...existingLabels, sensorLabelId]
-        notifyRegistryHandlers(state)
-        resolve()
-      } else {
-        reject(new Error('Failed to update area labels'))
-      }
-    })
-    send(state, {
-      id: msgId,
-      type: 'config/area_registry/update',
-      area_id: areaId,
-      labels: [...existingLabels, sensorLabelId],
-    })
-  })
+  const sensorLabelIds = sensorEntityId
+    ? [await ensureLabel(state, `${TEMPERATURE_SENSOR_LABEL_PREFIX}${sensorEntityId}`)]
+    : []
+  await updateLabels(state, { kind: 'area', id: areaId }, (current) => [
+    ...withoutLabels(state, current, (name) => name.startsWith(TEMPERATURE_SENSOR_LABEL_PREFIX)),
+    ...sensorLabelIds,
+  ])
 }
 
 export async function updateArea(
@@ -216,59 +88,29 @@ export async function updateArea(
   areaId: string,
   updates: { name?: string; floor_id?: string | null; icon?: string | null }
 ): Promise<void> {
-  const area = state.areaRegistry.get(areaId)
-  if (!area) throw new Error('Area not found')
+  if (!state.areaRegistry.has(areaId)) throw new Error('Area not found')
 
-  const oldName = area.name
-
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success, result) => {
-      if (success) {
-        // Update local registry - merge our updates with existing area
-        const updatedArea: AreaRegistryEntry = {
-          ...area,
-          ...((result as Partial<AreaRegistryEntry>) || {}),
-        }
-        // Explicitly apply our updates in case they're not in the result
-        if (updates.name !== undefined) updatedArea.name = updates.name
-        if (updates.floor_id !== undefined) updatedArea.floor_id = updates.floor_id || undefined
-        if (updates.icon !== undefined) updatedArea.icon = updates.icon || undefined
-
-        state.areaRegistry.set(areaId, updatedArea)
-        state.areas.set(areaId, updatedArea.name)
-
-        // If name changed, update entityAreas to use the new name
-        if (updates.name && updates.name !== oldName) {
-          for (const [entityId, areaName] of state.entityAreas) {
-            if (areaName === oldName) {
-              state.entityAreas.set(entityId, updates.name)
-            }
-          }
-          // Re-apply area names to entity attributes
-          applyAreasToEntities(state)
-          notifyMessageHandlers(state)
-        }
-
-        notifyRegistryHandlers(state)
-        resolve()
-      } else {
-        reject(new Error('Failed to update area'))
-      }
-    })
-
-    const payload: Record<string, unknown> = {
-      id: msgId,
-      type: 'config/area_registry/update',
-      area_id: areaId,
-    }
-
-    if (updates.name !== undefined) payload.name = updates.name
-    if (updates.floor_id !== undefined) payload.floor_id = updates.floor_id
-    if (updates.icon !== undefined) payload.icon = updates.icon
-
-    send(state, payload)
+  const result = await request<Partial<AreaRegistryEntry> | null>(state, {
+    type: 'config/area_registry/update',
+    area_id: areaId,
+    ...updates,
   })
+
+  const area = state.areaRegistry.get(areaId)
+  if (!area) return // Deleted elsewhere in the meantime
+
+  const updatedArea: AreaRegistryEntry = { ...area, ...result }
+  // Explicitly apply our updates in case they're not in the result
+  if (updates.name !== undefined) updatedArea.name = updates.name
+  if (updates.floor_id !== undefined) updatedArea.floor_id = updates.floor_id || undefined
+  if (updates.icon !== undefined) updatedArea.icon = updates.icon || undefined
+  state.areaRegistry.set(areaId, updatedArea)
+
+  if (updatedArea.name !== area.name) {
+    rebuildEntityAreas(state)
+    notifyMessageHandlers(state)
+  }
+  notifyRegistryHandlers(state)
 }
 
 export async function createArea(
@@ -276,81 +118,22 @@ export async function createArea(
   name: string,
   floorId?: string
 ): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success, result, error) => {
-      if (success && isAreaRegistryEntry(result)) {
-        // Add to local registries
-        state.areaRegistry.set(result.area_id, result)
-        state.areas.set(result.area_id, result.name)
-        notifyRegistryHandlers(state)
-        resolve(result.area_id)
-      } else {
-        reject(new Error(error?.message || 'Failed to create area'))
-      }
-    })
-
-    const payload: Record<string, unknown> = {
-      id: msgId,
-      type: 'config/area_registry/create',
-      name,
-    }
-    if (floorId) payload.floor_id = floorId
-
-    send(state, payload)
+  const area = await request(state, {
+    type: 'config/area_registry/create',
+    name,
+    ...(floorId ? { floor_id: floorId } : {}),
   })
+  if (!isAreaRegistryEntry(area)) throw new Error('Failed to create area')
+
+  state.areaRegistry.set(area.area_id, area)
+  notifyRegistryHandlers(state)
+  return area.area_id
 }
 
 export async function deleteArea(state: HAWebSocketState, areaId: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success) => {
-      if (success) {
-        // Remove from local registries
-        state.areaRegistry.delete(areaId)
-        state.areas.delete(areaId)
-        notifyRegistryHandlers(state)
-        resolve()
-      } else {
-        reject(new Error('Failed to delete area'))
-      }
-    })
-
-    send(state, {
-      id: msgId,
-      type: 'config/area_registry/delete',
-      area_id: areaId,
-    })
-  })
-}
-
-/**
- * Update an area's labels array directly (used for cleanup operations)
- */
-export async function updateAreaLabels(
-  state: HAWebSocketState,
-  areaId: string,
-  labels: string[]
-): Promise<void> {
-  const area = state.areaRegistry.get(areaId)
-  if (!area) return
-
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success) => {
-      if (success) {
-        area.labels = labels
-        notifyRegistryHandlers(state)
-        resolve()
-      } else {
-        reject(new Error('Failed to update area labels'))
-      }
-    })
-    send(state, {
-      id: msgId,
-      type: 'config/area_registry/update',
-      area_id: areaId,
-      labels,
-    })
-  })
+  await request(state, { type: 'config/area_registry/delete', area_id: areaId })
+  state.areaRegistry.delete(areaId)
+  rebuildEntityAreas(state)
+  notifyMessageHandlers(state)
+  notifyRegistryHandlers(state)
 }

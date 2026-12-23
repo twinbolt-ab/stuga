@@ -47,6 +47,9 @@ export const LONG_PRESS_DURATION = 500
 // WebSocket reconnect delay (ms)
 export const RECONNECT_DELAY = 5000
 
+// How long to collect registry change events before reloading that registry (ms)
+export const REGISTRY_RELOAD_DELAY = 500
+
 // Duration for optimistic UI updates before reverting (ms)
 export const OPTIMISTIC_DURATION = 5000
 

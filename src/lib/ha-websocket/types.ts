@@ -36,6 +36,15 @@ export interface HAConfig {
   version?: string
 }
 
+export type RegistryKind = 'label' | 'floor' | 'area' | 'device' | 'entity'
+
+// The parts of a device registry entry we use
+export interface DeviceRegistryEntry {
+  id: string
+  area_id?: string | null
+  parent_device_id?: string | null
+}
+
 // Shared state interface - internal state accessible by all modules
 export interface HAWebSocketState {
   // Connection
@@ -46,20 +55,13 @@ export interface HAWebSocketState {
   messageId: number
   isAuthenticated: boolean
   reconnectTimeout: NodeJS.Timeout | null
+  /** Bumped on every connect and disconnect, so events from an old socket can be ignored */
+  connectionId: number
   isInitialConnection: boolean
   lastDiagnostic: DiagnosticResult | null
 
   // HA config (unit system, etc.)
   config: HAConfig | null
-
-  // Message IDs for registry fetches
-  statesMessageId: number
-  entityRegistryMessageId: number
-  areaRegistryMessageId: number
-  labelRegistryMessageId: number
-  floorRegistryMessageId: number
-  deviceRegistryMessageId: number
-  configMessageId: number
 
   // Entities
   entities: Map<string, HAEntity>
@@ -67,12 +69,16 @@ export interface HAWebSocketState {
   optimisticOverrides: Map<string, OptimisticOverride>
 
   // Registries
-  areas: Map<string, string>
   areaRegistry: Map<string, AreaRegistryEntry>
   entityRegistry: Map<string, EntityRegistryEntry>
-  deviceRegistry: Map<string, { id: string; area_id?: string }>
+  deviceRegistry: Map<string, DeviceRegistryEntry>
   labels: Map<string, HALabel>
   floors: Map<string, HAFloor>
+
+  // Sync bookkeeping
+  registryReloadTimers: Map<RegistryKind, NodeJS.Timeout>
+  pendingLabels: Map<string, Promise<string>>
+  labelQueues: Map<string, Promise<void>>
 
   // Handlers
   messageHandlers: Set<MessageHandler>
@@ -92,29 +98,25 @@ export function createInitialState(): HAWebSocketState {
     messageId: 1,
     isAuthenticated: false,
     reconnectTimeout: null,
+    connectionId: 0,
     isInitialConnection: true,
     lastDiagnostic: null,
 
     config: null,
 
-    statesMessageId: 0,
-    entityRegistryMessageId: 0,
-    areaRegistryMessageId: 0,
-    labelRegistryMessageId: 0,
-    floorRegistryMessageId: 0,
-    deviceRegistryMessageId: 0,
-    configMessageId: 0,
-
     entities: new Map(),
     entityAreas: new Map(),
     optimisticOverrides: new Map(),
 
-    areas: new Map(),
     areaRegistry: new Map(),
     entityRegistry: new Map(),
     deviceRegistry: new Map(),
     labels: new Map(),
     floors: new Map(),
+
+    registryReloadTimers: new Map(),
+    pendingLabels: new Map(),
+    labelQueues: new Map(),
 
     messageHandlers: new Set(),
     connectionHandlers: new Set(),
