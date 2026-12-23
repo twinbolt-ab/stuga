@@ -9,6 +9,7 @@ import { t } from '@/lib/i18n'
 import { createFloor, updateFloor, setFloorOrder } from '@/lib/ha-websocket'
 import { ORDER_GAP } from '@/lib/constants'
 import { logger } from '@/lib/logger'
+import { withHAReason } from '@/lib/ha-error-message'
 import type { HAFloor } from '@/types/ha'
 
 interface FloorCreateModalProps {
@@ -58,7 +59,7 @@ export function FloorCreateModal({ isOpen, floors, onClose, onCreate }: FloorCre
       onCreate(newFloorId)
     } catch (error) {
       logger.error('FloorCreate', 'Failed to create floor:', error)
-      showError(t.errors.saveFailed)
+      showError(withHAReason(t.errors.saveFailed, error))
     } finally {
       setIsCreating(false)
     }

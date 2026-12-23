@@ -15,6 +15,7 @@ import { logRoomEdit, logFloorCreate } from '@/lib/analytics'
 import { getAreaTemperatureSensor, setAreaTemperatureSensor } from '@/lib/metadata'
 import { isAreaFavorite, toggleAreaFavorite } from '@/lib/hooks/useFavorites'
 import { logger } from '@/lib/logger'
+import { withHAReason } from '@/lib/ha-error-message'
 import type { RoomWithDevices, HAFloor } from '@/types/ha'
 
 interface RoomEditModalProps {
@@ -105,7 +106,7 @@ export function RoomEditModal({
       onClose()
     } catch (error) {
       logger.error('RoomEdit', 'Failed to update room:', error)
-      showError(t.errors.saveFailed)
+      showError(withHAReason(t.errors.saveFailed, error))
     } finally {
       setIsSaving(false)
     }

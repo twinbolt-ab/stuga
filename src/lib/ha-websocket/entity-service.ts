@@ -1,8 +1,8 @@
 import type { HAEntity, HALabel, EntityRegistryEntry } from '@/types/ha'
-import type { HAWebSocketState, OptimisticOverride } from './types'
+import type { DeviceRegistryEntry, HAWebSocketState, OptimisticOverride } from './types'
 import { ensureLabel, updateLabels, withoutLabels } from './label-store'
 import { notifyMessageHandlers, notifyRegistryHandlers } from './message-router'
-import { rebuildEntityAreas } from './entity-areas'
+import { rebuildEntityAreas, resolveAreaId } from './entity-areas'
 import { HARequestError, request } from './request'
 import {
   DEVICE_ORDER_LABEL_PREFIX,
@@ -124,6 +124,35 @@ export async function setEntityOrder(
   ])
 }
 
+/**
+ * Decide where a new room has to be stored.
+ *
+ * An entity without a name of its own represents its device, and since 2026.10 HA rejects
+ * a room on such an entity: the room belongs on the device. Other entities on that device
+ * without a room of their own move along with it.
+ */
+function planAreaChange(
+  state: HAWebSocketState,
+  entry: EntityRegistryEntry | undefined,
+  updates: { name?: string | null; area_id?: string | null }
+): { entityAreaId?: string | null; device?: { id: string; areaId: string | null } } {
+  const { area_id: areaId } = updates
+  if (areaId === undefined) return {}
+  if (!entry) return { entityAreaId: areaId }
+
+  const isUnchanged = (resolveAreaId(state, entry) ?? null) === areaId
+  const ownName = (updates.name === undefined ? entry.name : updates.name) || entry.original_name
+  if (!entry.device_id || ownName) {
+    // Writing an unchanged room would pin an entity that follows its device
+    return isUnchanged ? {} : { entityAreaId: areaId }
+  }
+
+  return {
+    entityAreaId: entry.area_id ? null : undefined,
+    device: isUnchanged && !entry.area_id ? undefined : { id: entry.device_id, areaId },
+  }
+}
+
 export async function updateEntity(
   state: HAWebSocketState,
   entityId: string,
@@ -135,11 +164,37 @@ export async function updateEntity(
   }
 ): Promise<void> {
   // Entity might not be in registry (e.g., YAML-defined scenes), but we can still try to update it
-  const result = await request<{ entity_entry?: Partial<EntityRegistryEntry> } | null>(state, {
-    type: 'config/entity_registry/update',
-    entity_id: entityId,
-    ...updates,
-  })
+  const { area_id: _areaId, ...fields } = updates
+  const { entityAreaId, device } = planAreaChange(
+    state,
+    state.entityRegistry.get(entityId),
+    updates
+  )
+  const changes = entityAreaId === undefined ? fields : { ...fields, area_id: entityAreaId }
+
+  // The device goes first: if HA refuses the move, nothing has been changed
+  if (device) {
+    const updatedDevice = await request<Partial<DeviceRegistryEntry> | null>(state, {
+      type: 'config/device_registry/update',
+      device_id: device.id,
+      area_id: device.areaId,
+    })
+    state.deviceRegistry.set(device.id, {
+      ...state.deviceRegistry.get(device.id),
+      ...updatedDevice,
+      id: device.id,
+      area_id: device.areaId,
+    })
+  }
+
+  const result =
+    Object.keys(changes).length > 0
+      ? await request<{ entity_entry?: Partial<EntityRegistryEntry> } | null>(state, {
+          type: 'config/entity_registry/update',
+          entity_id: entityId,
+          ...changes,
+        })
+      : null
 
   const updatedEntity: EntityRegistryEntry = {
     ...state.entityRegistry.get(entityId),
@@ -148,7 +203,7 @@ export async function updateEntity(
   }
   // Explicitly apply our updates in case they're not in the result
   if (updates.name !== undefined) updatedEntity.name = updates.name || undefined
-  if (updates.area_id !== undefined) updatedEntity.area_id = updates.area_id || undefined
+  if (entityAreaId !== undefined) updatedEntity.area_id = entityAreaId || undefined
   if (updates.icon !== undefined) updatedEntity.icon = updates.icon || undefined
   if (updates.device_class !== undefined)
     updatedEntity.device_class = updates.device_class || undefined

@@ -17,6 +17,7 @@ import {
 } from '@/lib/ha-websocket'
 import { useSettings } from '@/lib/hooks/useSettings'
 import { logger } from '@/lib/logger'
+import { withHAReason } from '@/lib/ha-error-message'
 import type { RoomWithDevices, HAFloor, HAEntity } from '@/types/ha'
 
 interface BulkEditRoomsModalProps {
@@ -72,7 +73,7 @@ export function BulkEditRoomsModal({
       onClose()
     } catch (error) {
       logger.error('BulkEdit', 'Failed to update rooms:', error)
-      showError(t.errors.saveFailed)
+      showError(withHAReason(t.errors.saveFailed, error))
     } finally {
       setIsSaving(false)
     }
@@ -222,7 +223,7 @@ export function BulkEditDevicesModal({
       onClose()
     } catch (error) {
       logger.error('BulkEdit', 'Failed to update devices:', error)
-      showError(t.errors.saveFailed)
+      showError(withHAReason(t.errors.saveFailed, error))
     } finally {
       setIsSaving(false)
     }

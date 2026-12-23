@@ -115,7 +115,9 @@ export class FakeHomeAssistant {
   ): void {
     const { id: _id, type: _type, ...fields } = message
     const items = this.registries[kind]
-    const entry = items.find((item) => item[ID_FIELD[kind]] === message[ID_FIELD[kind]])
+    // A device lists itself as `id`, but commands call it `device_id`
+    const targetId = kind === 'device' ? message.device_id : message[ID_FIELD[kind]]
+    const entry = items.find((item) => item[ID_FIELD[kind]] === targetId)
 
     if (action === 'list') {
       this.succeed(socket, message, items)

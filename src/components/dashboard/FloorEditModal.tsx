@@ -11,6 +11,7 @@ import { t } from '@/lib/i18n'
 import { updateFloor } from '@/lib/ha-websocket'
 import { logFloorEdit } from '@/lib/analytics'
 import { logger } from '@/lib/logger'
+import { withHAReason } from '@/lib/ha-error-message'
 import type { HAFloor, RoomWithDevices } from '@/types/ha'
 
 interface FloorEditModalProps {
@@ -57,7 +58,7 @@ export function FloorEditModal({
       onClose()
     } catch (error) {
       logger.error('FloorEdit', 'Failed to update floor:', error)
-      showError(t.errors.saveFailed)
+      showError(withHAReason(t.errors.saveFailed, error))
     } finally {
       setIsSaving(false)
     }

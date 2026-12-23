@@ -50,6 +50,7 @@ export interface EntityRegistryEntry {
   device_id?: string
   labels?: string[]
   name?: string
+  original_name?: string | null
   icon?: string
   disabled_by?: string
   hidden_by?: string
