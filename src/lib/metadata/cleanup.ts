@@ -29,9 +29,8 @@ export async function cleanupRoomOrderLabels(): Promise<{ deletedCount: number }
   for (const [areaId, area] of areaRegistry) {
     const areaLabels = area.labels || []
     if (areaLabels.some((labelId) => roomOrderLabelIds.has(labelId))) {
-      const filteredLabels = areaLabels.filter((id) => !roomOrderLabelIds.has(id))
       try {
-        await ws.updateAreaLabels(areaId, filteredLabels)
+        await ws.removeAreaLabels(areaId, roomOrderLabelIds)
       } catch (error) {
         logger.error('Metadata', `Failed to update area ${areaId} labels:`, error)
       }
@@ -75,9 +74,8 @@ export async function cleanupEntityOrderLabels(): Promise<{ deletedCount: number
   for (const [entityId, entity] of entityRegistry) {
     const entityLabels = entity.labels || []
     if (entityLabels.some((labelId) => entityOrderLabelIds.has(labelId))) {
-      const filteredLabels = entityLabels.filter((id) => !entityOrderLabelIds.has(id))
       try {
-        await ws.updateEntityLabels(entityId, filteredLabels)
+        await ws.removeEntityLabels(entityId, entityOrderLabelIds)
       } catch (error) {
         logger.error('Metadata', `Failed to update entity ${entityId} labels:`, error)
       }

@@ -121,15 +121,17 @@ export function useHAConnection() {
       setConnectionError(diagnostic)
     })
 
-    // Handle visibility change (for web - proactively refresh OAuth token on tab focus)
+    // On tab focus: refresh the OAuth token if needed, then check the socket survived
     // Only set up once globally
     const handleVisibilityChange = () => {
       if (document.visibilityState !== 'visible') return
 
       void (async () => {
-        // Only handle OAuth
         const usingOAuth = await isUsingOAuth()
-        if (!usingOAuth) return
+        if (!usingOAuth) {
+          ws.checkConnection()
+          return
+        }
 
         logger.debug('useHAConnection', 'Tab became visible, checking token')
         const result = await getValidAccessToken()
@@ -146,6 +148,7 @@ export function useHAConnection() {
             ws.connect()
           }
         }
+        ws.checkConnection()
       })()
     }
 

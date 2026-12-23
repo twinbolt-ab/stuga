@@ -1,172 +1,115 @@
 import type { HAEntity, HALabel, HAFloor, AreaRegistryEntry, EntityRegistryEntry } from '@/types/ha'
-import type { HAWebSocketState, HAConfig } from './types'
-import { send, getNextMessageId } from './connection'
+import type { DeviceRegistryEntry, HAConfig, HAWebSocketState, RegistryKind } from './types'
 import { notifyMessageHandlers, notifyRegistryHandlers } from './message-router'
+import { applyAreasToEntities, rebuildEntityAreas } from './entity-areas'
 import { clearOptimisticState } from './entity-service'
+import { request } from './request'
+import { REGISTRY_RELOAD_DELAY } from '@/lib/constants'
 import { logger } from '@/lib/logger'
 
-export function subscribeToStateChanges(state: HAWebSocketState): void {
-  send(state, {
-    id: getNextMessageId(state),
-    type: 'subscribe_events',
-    event_type: 'state_changed',
+// Large homes on slow links can take a while to send their registries
+const LOAD_TIMEOUT = 120000
+
+const REGISTRY_KINDS: RegistryKind[] = ['label', 'floor', 'area', 'device', 'entity']
+
+/** Replace the contents of a map, so entries deleted in HA disappear here too. */
+function replaceAll<T>(map: Map<string, T>, items: T[], getId: (item: T) => string): void {
+  map.clear()
+  for (const item of items) map.set(getId(item), item)
+}
+
+/** Request something large, marking the connection as busy until it has arrived. */
+async function requestLoad<T>(state: HAWebSocketState, type: string): Promise<T> {
+  state.pendingLoads++
+  try {
+    return await request<T>(state, { type }, LOAD_TIMEOUT)
+  } finally {
+    state.pendingLoads--
+  }
+}
+
+async function loadRegistry(state: HAWebSocketState, kind: RegistryKind): Promise<void> {
+  const items = await requestLoad<unknown[]>(state, `config/${kind}_registry/list`)
+
+  switch (kind) {
+    case 'label':
+      replaceAll(state.labels, items as HALabel[], (label) => label.label_id)
+      break
+    case 'floor':
+      replaceAll(state.floors, items as HAFloor[], (floor) => floor.floor_id)
+      break
+    case 'area':
+      replaceAll(state.areaRegistry, items as AreaRegistryEntry[], (area) => area.area_id)
+      break
+    case 'device':
+      replaceAll(state.deviceRegistry, items as DeviceRegistryEntry[], (device) => device.id)
+      break
+    case 'entity':
+      replaceAll(state.entityRegistry, items as EntityRegistryEntry[], (entry) => entry.entity_id)
+      break
+  }
+  logger.debug('HA WS', 'Loaded', items.length, `${kind} registry entries`)
+
+  if (kind === 'area' || kind === 'device' || kind === 'entity') {
+    rebuildEntityAreas(state)
+    if (state.entities.size > 0) notifyMessageHandlers(state)
+  }
+  notifyRegistryHandlers(state)
+}
+
+async function loadConfig(state: HAWebSocketState): Promise<void> {
+  state.config = await requestLoad<HAConfig>(state, 'get_config')
+  logger.debug('HA WS', 'Loaded config, temperature unit:', state.config.unit_system?.temperature)
+}
+
+async function loadStates(state: HAWebSocketState): Promise<void> {
+  const entities = await requestLoad<HAEntity[]>(state, 'get_states')
+  replaceAll(state.entities, entities, (entity) => entity.entity_id)
+  applyAreasToEntities(state)
+  notifyMessageHandlers(state)
+}
+
+function runInBackground(task: Promise<unknown>, description: string): void {
+  task.catch((error: unknown) => {
+    logger.warn('HA WS', `Failed to ${description}:`, error)
   })
 }
 
-/** Called after auth to load config, labels, floors, areas, devices, entities, and states. */
-export function fetchAllRegistries(state: HAWebSocketState): void {
-  fetchConfig(state)
-  fetchLabelRegistry(state)
-  fetchFloorRegistry(state)
-  fetchAreaRegistry(state)
-  fetchDeviceRegistry(state)
-  fetchEntityRegistry(state)
-  fetchAllStates(state)
-}
-
-function fetchConfig(state: HAWebSocketState): void {
-  state.configMessageId = getNextMessageId(state)
-  send(state, {
-    id: state.configMessageId,
-    type: 'get_config',
-  })
-}
-
-function fetchAreaRegistry(state: HAWebSocketState): void {
-  state.areaRegistryMessageId = getNextMessageId(state)
-  send(state, {
-    id: state.areaRegistryMessageId,
-    type: 'config/area_registry/list',
-  })
-}
-
-function fetchEntityRegistry(state: HAWebSocketState): void {
-  state.entityRegistryMessageId = getNextMessageId(state)
-  send(state, {
-    id: state.entityRegistryMessageId,
-    type: 'config/entity_registry/list',
-  })
-}
-
-function fetchLabelRegistry(state: HAWebSocketState): void {
-  state.labelRegistryMessageId = getNextMessageId(state)
-  send(state, {
-    id: state.labelRegistryMessageId,
-    type: 'config/label_registry/list',
-  })
-}
-
-function fetchFloorRegistry(state: HAWebSocketState): void {
-  state.floorRegistryMessageId = getNextMessageId(state)
-  send(state, {
-    id: state.floorRegistryMessageId,
-    type: 'config/floor_registry/list',
-  })
-}
-
-function fetchDeviceRegistry(state: HAWebSocketState): void {
-  state.deviceRegistryMessageId = getNextMessageId(state)
-  send(state, {
-    id: state.deviceRegistryMessageId,
-    type: 'config/device_registry/list',
-  })
-}
-
-function fetchAllStates(state: HAWebSocketState): void {
-  state.statesMessageId = getNextMessageId(state)
-  send(state, {
-    id: state.statesMessageId,
-    type: 'get_states',
-  })
-}
-
-export function handleRegistryResult(
-  state: HAWebSocketState,
-  messageId: number,
-  result: unknown
-): boolean {
-  // Handle config (not an array)
-  if (messageId === state.configMessageId && result && typeof result === 'object') {
-    state.config = result as HAConfig
-    logger.debug('HA WS', 'Loaded config, temperature unit:', state.config.unit_system?.temperature)
-    return true
+/**
+ * Called after auth. Subscribes before loading, so nothing that changes in between is missed.
+ */
+export function startSync(state: HAWebSocketState): void {
+  const events = ['state_changed', ...REGISTRY_KINDS.map((kind) => `${kind}_registry_updated`)]
+  for (const event of events) {
+    runInBackground(
+      request(state, { type: 'subscribe_events', event_type: event }),
+      `subscribe to ${event}`
+    )
   }
 
-  if (!Array.isArray(result)) return false
-
-  if (messageId === state.labelRegistryMessageId) {
-    for (const label of result as HALabel[]) {
-      state.labels.set(label.label_id, label)
-    }
-    logger.debug('HA WS', 'Loaded', state.labels.size, 'labels')
-    return true
+  runInBackground(loadConfig(state), 'load config')
+  for (const kind of REGISTRY_KINDS) {
+    runInBackground(loadRegistry(state, kind), `load ${kind} registry`)
   }
+  runInBackground(loadStates(state), 'load states')
+}
 
-  if (messageId === state.floorRegistryMessageId) {
-    for (const floor of result as HAFloor[]) {
-      state.floors.set(floor.floor_id, floor)
-    }
-    logger.debug('HA WS', 'Loaded', state.floors.size, 'floors')
-    notifyRegistryHandlers(state)
-    return true
+/**
+ * Reload a registry that changed in HA. Returns false if the event is not a registry event.
+ * Bursts (bulk edits, integrations starting up) are collapsed into one reload.
+ */
+export function handleRegistryEvent(state: HAWebSocketState, eventType: string): boolean {
+  const kind = REGISTRY_KINDS.find((candidate) => eventType === `${candidate}_registry_updated`)
+  if (!kind) return false
+
+  if (!state.registryReloadTimers.has(kind)) {
+    const timer = setTimeout(() => {
+      state.registryReloadTimers.delete(kind)
+      runInBackground(loadRegistry(state, kind), `reload ${kind} registry`)
+    }, REGISTRY_RELOAD_DELAY)
+    state.registryReloadTimers.set(kind, timer)
   }
-
-  if (messageId === state.areaRegistryMessageId) {
-    for (const area of result as AreaRegistryEntry[]) {
-      state.areas.set(area.area_id, area.name)
-      state.areaRegistry.set(area.area_id, area)
-    }
-    logger.debug('HA WS', 'Loaded', state.areas.size, 'areas')
-    notifyRegistryHandlers(state)
-    return true
-  }
-
-  if (messageId === state.deviceRegistryMessageId) {
-    for (const device of result as { id: string; area_id?: string }[]) {
-      state.deviceRegistry.set(device.id, device)
-    }
-    logger.debug('HA WS', 'Loaded', state.deviceRegistry.size, 'devices')
-    // Re-map entity areas in case entity registry loaded first
-    remapEntityAreas(state)
-    return true
-  }
-
-  if (messageId === state.entityRegistryMessageId) {
-    // Entity registry response - map entity_id to area name
-    for (const entry of result as EntityRegistryEntry[]) {
-      state.entityRegistry.set(entry.entity_id, entry)
-      // Check entity area first, then fall back to device area
-      let areaId = entry.area_id
-      if (!areaId && entry.device_id) {
-        const device = state.deviceRegistry.get(entry.device_id)
-        areaId = device?.area_id
-      }
-      if (areaId) {
-        const areaName = state.areas.get(areaId)
-        if (areaName) {
-          state.entityAreas.set(entry.entity_id, areaName)
-        }
-      }
-    }
-    logger.debug('HA WS', 'Mapped', state.entityAreas.size, 'entities to areas')
-    // Re-notify with updated area info
-    applyAreasToEntities(state)
-    notifyMessageHandlers(state)
-    notifyRegistryHandlers(state)
-    return true
-  }
-
-  if (messageId === state.statesMessageId) {
-    // Initial state fetch
-    for (const entity of result as HAEntity[]) {
-      state.entities.set(entity.entity_id, entity)
-    }
-    applyAreasToEntities(state)
-    notifyMessageHandlers(state)
-    return true
-  }
-
-  return false
+  return true
 }
 
 export function handleStateChange(
@@ -188,35 +131,4 @@ export function handleStateChange(
     state.entities.delete(entityId)
   }
   notifyMessageHandlers(state)
-}
-
-/** Copies area name from entityAreas map into entity.attributes.area for convenience. */
-export function applyAreasToEntities(state: HAWebSocketState): void {
-  for (const [entityId, areaName] of state.entityAreas) {
-    const entity = state.entities.get(entityId)
-    if (entity) {
-      entity.attributes.area = areaName
-    }
-  }
-}
-
-/** Re-processes entity-to-area mappings when device registry loads after entity registry. */
-export function remapEntityAreas(state: HAWebSocketState): void {
-  for (const [entityId, entry] of state.entityRegistry) {
-    if (state.entityAreas.has(entityId)) continue // Already mapped
-
-    // Check device area
-    if (entry.device_id) {
-      const device = state.deviceRegistry.get(entry.device_id)
-      if (device?.area_id) {
-        const areaName = state.areas.get(device.area_id)
-        if (areaName) {
-          state.entityAreas.set(entityId, areaName)
-        }
-      }
-    }
-  }
-  applyAreasToEntities(state)
-  notifyMessageHandlers(state)
-  notifyRegistryHandlers(state)
 }
