@@ -47,7 +47,11 @@ export interface ToastContainerProps {
 
 export function ToastContainer({ toasts, onDismiss }: ToastContainerProps) {
   return (
-    <div className="fixed top-4 left-4 right-4 z-[100] flex flex-col gap-2 pointer-events-none">
+    // Above bottom sheets (z-100/110) and the full-screen picker (z-200), which portal to <body>
+    <div
+      className="fixed left-4 right-4 z-[300] flex flex-col gap-2 pointer-events-none"
+      style={{ top: 'calc(env(safe-area-inset-top, 0px) + 1rem)' }}
+    >
       <AnimatePresence mode="sync">
         {toasts.map((toast) => (
           <div key={toast.id} className="pointer-events-auto">
