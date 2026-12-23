@@ -1,5 +1,5 @@
-• Covers and blinds support — control shades, curtains, and garage doors
-• Drag to position covers precisely
-• Per-cover settings: invert direction or set a custom "closed" position
-• Setup form stays above the keyboard on iOS
-• Smoother keyboard handling on iOS and Android
+• Changes made in Home Assistant now show up in Stuga without a reload
+• Stuga notices lost connections faster, including when you reopen the app
+• When a change can't be saved, you now see the reason
+• Fixed moving some lights and other devices to another room
+• Labels added in Home Assistant are no longer removed when you edit a device or room in Stuga

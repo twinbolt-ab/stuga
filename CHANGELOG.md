@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.40] - 2026-12-23
+
+This release makes moving devices between rooms reliable and keeps Stuga better in step with Home Assistant.
+
+**Improvements**
+- Changes made in Home Assistant now show up in Stuga without a reload
+- Stuga notices lost connections faster, including when you reopen the app
+- When a change can't be saved, you now see the reason
+
+**Bug Fixes**
+- Fixed moving some lights and other devices to another room
+- Labels added in Home Assistant are no longer removed when you edit a device or room in Stuga
+
+
 ## [0.3.39] - 2026-05-07
 
 Covers and blinds are here, with smart controls for tricky setups and smoother input on iOS.
