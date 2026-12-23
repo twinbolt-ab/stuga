@@ -1,8 +1,9 @@
 import type { HAEntity, HALabel, EntityRegistryEntry } from '@/types/ha'
-import { isHALabel } from '@/types/ha'
 import type { HAWebSocketState, OptimisticOverride } from './types'
-import { send, getNextMessageId } from './connection'
-import { registerCallback, notifyMessageHandlers, notifyRegistryHandlers } from './message-router'
+import { ensureLabel, updateLabels, withoutLabels } from './label-store'
+import { notifyMessageHandlers, notifyRegistryHandlers } from './message-router'
+import { rebuildEntityAreas } from './entity-areas'
+import { HARequestError, request } from './request'
 import {
   DEVICE_ORDER_LABEL_PREFIX,
   DEFAULT_ORDER,
@@ -106,78 +107,21 @@ export function getEntityOrder(state: HAWebSocketState, entityId: string): numbe
   return DEFAULT_ORDER
 }
 
-/** Returns existing label ID or creates a new one in HA's label registry. */
-async function ensureOrderLabel(
-  state: HAWebSocketState,
-  prefix: string,
-  order: number
-): Promise<string> {
-  const paddedOrder = order.toString().padStart(2, '0')
-  const labelName = `${prefix}${paddedOrder}`
-
-  // Check if label already exists
-  for (const [labelId, label] of state.labels) {
-    if (label.name === labelName) {
-      return labelId
-    }
-  }
-
-  // Create new label
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success, result) => {
-      if (success && isHALabel(result)) {
-        state.labels.set(result.label_id, result)
-        resolve(result.label_id)
-      } else {
-        reject(new Error('Failed to create label'))
-      }
-    })
-    send(state, {
-      id: msgId,
-      type: 'config/label_registry/create',
-      name: labelName,
-    })
-  })
-}
-
 export async function setEntityOrder(
   state: HAWebSocketState,
   entityId: string,
   order: number
 ): Promise<void> {
-  const entity = state.entityRegistry.get(entityId)
-  if (!entity) return
+  if (!state.entityRegistry.has(entityId)) return
 
-  // Get existing non-order labels
-  const existingLabels = (entity.labels || []).filter((labelId) => {
-    const label = state.labels.get(labelId)
-    return !label?.name.startsWith(DEVICE_ORDER_LABEL_PREFIX)
-  })
-
-  // Get or create the order label
-  const orderLabelId = await ensureOrderLabel(state, DEVICE_ORDER_LABEL_PREFIX, order)
-
-  // Update entity with new labels
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success) => {
-      if (success) {
-        // Update local registry
-        entity.labels = [...existingLabels, orderLabelId]
-        notifyRegistryHandlers(state)
-        resolve()
-      } else {
-        reject(new Error('Failed to update entity labels'))
-      }
-    })
-    send(state, {
-      id: msgId,
-      type: 'config/entity_registry/update',
-      entity_id: entityId,
-      labels: [...existingLabels, orderLabelId],
-    })
-  })
+  const orderLabelId = await ensureLabel(
+    state,
+    `${DEVICE_ORDER_LABEL_PREFIX}${order.toString().padStart(2, '0')}`
+  )
+  await updateLabels(state, { kind: 'entity', id: entityId }, (current) => [
+    ...withoutLabels(state, current, (name) => name.startsWith(DEVICE_ORDER_LABEL_PREFIX)),
+    orderLabelId,
+  ])
 }
 
 export async function updateEntity(
@@ -190,81 +134,39 @@ export async function updateEntity(
     device_class?: string | null
   }
 ): Promise<void> {
-  const entity = state.entityRegistry.get(entityId)
   // Entity might not be in registry (e.g., YAML-defined scenes), but we can still try to update it
-
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success, result) => {
-      if (success) {
-        // Update local registry - merge our updates with existing entity
-        const baseEntity = entity || ({ entity_id: entityId } as EntityRegistryEntry)
-        const updatedEntity: EntityRegistryEntry = {
-          ...baseEntity,
-          ...((result as Partial<EntityRegistryEntry>) || {}),
-        }
-        // Explicitly apply our updates in case they're not in the result
-        if (updates.name !== undefined) updatedEntity.name = updates.name || undefined
-        if (updates.area_id !== undefined) updatedEntity.area_id = updates.area_id || undefined
-        if (updates.icon !== undefined) updatedEntity.icon = updates.icon || undefined
-        if (updates.device_class !== undefined)
-          updatedEntity.device_class = updates.device_class || undefined
-
-        state.entityRegistry.set(entityId, updatedEntity)
-
-        // Update entity-to-area mapping
-        if (updatedEntity.area_id) {
-          const areaName = state.areas.get(updatedEntity.area_id)
-          if (areaName) {
-            state.entityAreas.set(entityId, areaName)
-            // Update entity attributes
-            const stateEntity = state.entities.get(entityId)
-            if (stateEntity) {
-              stateEntity.attributes.area = areaName
-            }
-          }
-        } else {
-          state.entityAreas.delete(entityId)
-          // Clear area from entity attributes
-          const stateEntity = state.entities.get(entityId)
-          if (stateEntity) {
-            delete stateEntity.attributes.area
-          }
-        }
-
-        // Update device_class in entity attributes if changed
-        if (updates.device_class !== undefined) {
-          const stateEntity = state.entities.get(entityId)
-          if (stateEntity) {
-            if (updates.device_class) {
-              stateEntity.attributes.device_class = updates.device_class
-            } else {
-              delete stateEntity.attributes.device_class
-            }
-          }
-        }
-
-        notifyMessageHandlers(state)
-        notifyRegistryHandlers(state)
-        resolve()
-      } else {
-        reject(new Error('Failed to update entity'))
-      }
-    })
-
-    const payload: Record<string, unknown> = {
-      id: msgId,
-      type: 'config/entity_registry/update',
-      entity_id: entityId,
-    }
-
-    if (updates.name !== undefined) payload.name = updates.name
-    if (updates.area_id !== undefined) payload.area_id = updates.area_id
-    if (updates.icon !== undefined) payload.icon = updates.icon
-    if (updates.device_class !== undefined) payload.device_class = updates.device_class
-
-    send(state, payload)
+  const result = await request<{ entity_entry?: Partial<EntityRegistryEntry> } | null>(state, {
+    type: 'config/entity_registry/update',
+    entity_id: entityId,
+    ...updates,
   })
+
+  const updatedEntity: EntityRegistryEntry = {
+    ...state.entityRegistry.get(entityId),
+    ...result?.entity_entry,
+    entity_id: entityId,
+  }
+  // Explicitly apply our updates in case they're not in the result
+  if (updates.name !== undefined) updatedEntity.name = updates.name || undefined
+  if (updates.area_id !== undefined) updatedEntity.area_id = updates.area_id || undefined
+  if (updates.icon !== undefined) updatedEntity.icon = updates.icon || undefined
+  if (updates.device_class !== undefined)
+    updatedEntity.device_class = updates.device_class || undefined
+  state.entityRegistry.set(entityId, updatedEntity)
+  rebuildEntityAreas(state)
+
+  // Update device_class in entity attributes if changed
+  const stateEntity = state.entities.get(entityId)
+  if (updates.device_class !== undefined && stateEntity) {
+    if (updates.device_class) {
+      stateEntity.attributes.device_class = updates.device_class
+    } else {
+      delete stateEntity.attributes.device_class
+    }
+  }
+
+  notifyMessageHandlers(state)
+  notifyRegistryHandlers(state)
 }
 
 /** Uses HA's native hidden_by registry field. */
@@ -299,61 +201,17 @@ export async function setEntityHidden(
   entityId: string,
   hidden: boolean
 ): Promise<void> {
-  const entity = state.entityRegistry.get(entityId)
-
   // Check if already in desired state
-  const isCurrentlyHidden = !!entity?.hidden_by
-  if (isCurrentlyHidden === hidden) return
+  if (isEntityHidden(state, entityId) === hidden) return
 
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success) => {
-      if (success) {
-        // Update local cache
-        if (entity) {
-          entity.hidden_by = hidden ? 'user' : undefined
-        }
-        notifyRegistryHandlers(state)
-        resolve()
-      } else {
-        reject(new Error('Failed to update entity hidden state'))
-      }
-    })
-    send(state, {
-      id: msgId,
-      type: 'config/entity_registry/update',
-      entity_id: entityId,
-      hidden_by: hidden ? 'user' : null,
-    })
+  await request(state, {
+    type: 'config/entity_registry/update',
+    entity_id: entityId,
+    hidden_by: hidden ? 'user' : null,
   })
-}
-
-/** Get or create the stuga-hidden label ID */
-async function ensureStugaHiddenLabel(state: HAWebSocketState): Promise<string> {
-  // Check if label already exists
-  for (const [labelId, label] of state.labels) {
-    if (label.name === STUGA_HIDDEN_LABEL) {
-      return labelId
-    }
-  }
-
-  // Create new label
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success, result) => {
-      if (success && isHALabel(result)) {
-        state.labels.set(result.label_id, result)
-        resolve(result.label_id)
-      } else {
-        reject(new Error('Failed to create stuga-hidden label'))
-      }
-    })
-    send(state, {
-      id: msgId,
-      type: 'config/label_registry/create',
-      name: STUGA_HIDDEN_LABEL,
-    })
-  })
+  const entity = state.entityRegistry.get(entityId)
+  if (entity) entity.hidden_by = hidden ? 'user' : undefined
+  notifyRegistryHandlers(state)
 }
 
 /** Check if entity has the stuga-hidden label (hidden in Stuga only) */
@@ -393,90 +251,23 @@ export async function setEntityHiddenInStuga(
   hidden: boolean,
   alsoHideInHA = false
 ): Promise<void> {
-  const entity = state.entityRegistry.get(entityId)
-  if (!entity) {
-    return
+  if (!state.entityRegistry.has(entityId)) return
+
+  if (isEntityHiddenInStuga(state, entityId) !== hidden) {
+    const labelIds = hidden ? [await ensureLabel(state, STUGA_HIDDEN_LABEL)] : []
+    await updateLabels(
+      state,
+      { kind: 'entity', id: entityId },
+      (current) => [
+        ...withoutLabels(state, current, (name) => name === STUGA_HIDDEN_LABEL),
+        ...labelIds,
+      ],
+      { optimistic: true }
+    )
   }
 
-  const currentLabels = entity.labels || []
-  const isCurrentlyHiddenInStuga = isEntityHiddenInStuga(state, entityId)
-
-  // If already in desired Stuga state, only update HA if needed
-  if (isCurrentlyHiddenInStuga === hidden) {
-    if (alsoHideInHA) {
-      await setEntityHidden(state, entityId, hidden)
-    }
-    return
-  }
-
-  if (hidden) {
-    // Add stuga-hidden label
-    const hiddenLabelId = await ensureStugaHiddenLabel(state)
-    const newLabels = [...currentLabels, hiddenLabelId]
-
-    // Optimistically update local state immediately
-    entity.labels = newLabels
-    notifyRegistryHandlers(state)
-
-    // Send to HA (don't await - fire and forget for optimistic UI)
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success) => {
-      if (!success) {
-        // Rollback on failure
-        entity.labels = currentLabels
-        notifyRegistryHandlers(state)
-      }
-    })
-    send(state, {
-      id: msgId,
-      type: 'config/entity_registry/update',
-      entity_id: entityId,
-      labels: newLabels,
-    })
-
-    // Also hide in HA if requested
-    if (alsoHideInHA) {
-      await setEntityHidden(state, entityId, true)
-    }
-  } else {
-    // Remove stuga-hidden label
-    let hiddenLabelId: string | undefined
-    for (const labelId of currentLabels) {
-      const label = state.labels.get(labelId)
-      if (label?.name === STUGA_HIDDEN_LABEL) {
-        hiddenLabelId = labelId
-        break
-      }
-    }
-
-    if (hiddenLabelId) {
-      const newLabels = currentLabels.filter((id) => id !== hiddenLabelId)
-
-      // Optimistically update local state immediately
-      entity.labels = newLabels
-      notifyRegistryHandlers(state)
-
-      // Send to HA (don't await - fire and forget for optimistic UI)
-      const msgId = getNextMessageId(state)
-      registerCallback(state, msgId, (success) => {
-        if (!success) {
-          // Rollback on failure
-          entity.labels = currentLabels
-          notifyRegistryHandlers(state)
-        }
-      })
-      send(state, {
-        id: msgId,
-        type: 'config/entity_registry/update',
-        entity_id: entityId,
-        labels: newLabels,
-      })
-    }
-
-    // Also unhide in HA if the setting is enabled
-    if (alsoHideInHA) {
-      await setEntityHidden(state, entityId, false)
-    }
+  if (alsoHideInHA) {
+    await setEntityHidden(state, entityId, hidden)
   }
 }
 
@@ -493,82 +284,33 @@ export async function syncStugaHiddenToHA(
 }
 
 export async function deleteScene(state: HAWebSocketState, entityId: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success) => {
-      if (success) {
-        // Remove from local registries
-        state.entities.delete(entityId)
-        state.entityRegistry.delete(entityId)
-        state.entityAreas.delete(entityId)
-        notifyMessageHandlers(state)
-        notifyRegistryHandlers(state)
-        resolve()
-      } else {
-        reject(new Error('Failed to delete scene'))
-      }
-    })
-
-    send(state, {
-      id: msgId,
-      type: 'call_service',
-      domain: 'scene',
-      service: 'delete',
-      service_data: {
-        entity_id: entityId,
-      },
-    })
+  await request(state, {
+    type: 'call_service',
+    domain: 'scene',
+    service: 'delete',
+    service_data: { entity_id: entityId },
   })
+  state.entities.delete(entityId)
+  state.entityRegistry.delete(entityId)
+  state.entityAreas.delete(entityId)
+  notifyMessageHandlers(state)
+  notifyRegistryHandlers(state)
 }
 
-export function callService(
+/** Never rejects: failures, including being offline, come back as `success: false`. */
+export async function callService(
   state: HAWebSocketState,
   domain: string,
   service: string,
   data?: Record<string, unknown>
 ): Promise<{ success: boolean; error?: { code: string; message: string } }> {
-  return new Promise((resolve) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success, _result, error) => {
-      resolve({ success, error })
-    })
-    send(state, {
-      id: msgId,
-      type: 'call_service',
-      domain,
-      service,
-      service_data: data,
-    })
-  })
-}
-
-/**
- * Update an entity's labels array directly (used for cleanup operations)
- */
-export async function updateEntityLabels(
-  state: HAWebSocketState,
-  entityId: string,
-  labels: string[]
-): Promise<void> {
-  const entity = state.entityRegistry.get(entityId)
-  if (!entity) return
-
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success) => {
-      if (success) {
-        entity.labels = labels
-        notifyRegistryHandlers(state)
-        resolve()
-      } else {
-        reject(new Error('Failed to update entity labels'))
-      }
-    })
-    send(state, {
-      id: msgId,
-      type: 'config/entity_registry/update',
-      entity_id: entityId,
-      labels,
-    })
-  })
+  try {
+    await request(state, { type: 'call_service', domain, service, service_data: data })
+    return { success: true }
+  } catch (error) {
+    if (error instanceof HARequestError) {
+      return { success: false, error: { code: error.code, message: error.message } }
+    }
+    return { success: false, error: { code: 'unknown_error', message: String(error) } }
+  }
 }

@@ -11,10 +11,9 @@
  */
 
 import type { FavoriteItem, FavoriteSection } from '@/types/ha'
-import { isHALabel } from '@/types/ha'
 import type { HAWebSocketState } from './types'
-import { send, getNextMessageId } from './connection'
-import { registerCallback, notifyRegistryHandlers } from './message-router'
+import { ensureLabel, updateLabels, withoutLabels, type LabelTarget } from './label-store'
+import { notifyRegistryHandlers } from './message-router'
 import {
   FAVORITE_LABEL_PREFIX,
   FAVORITE_SCENE_PREFIX,
@@ -249,54 +248,36 @@ function getNextOrder(state: HAWebSocketState, section: FavoriteSection): number
   return maxOrder + ORDER_GAP
 }
 
-/**
- * Get or create a favorite label.
- */
-async function ensureFavoriteLabel(
+const SECTION_PREFIX: Record<FavoriteSection, string> = {
+  scene: FAVORITE_SCENE_PREFIX,
+  room: FAVORITE_ROOM_PREFIX,
+  entity: FAVORITE_ENTITY_PREFIX,
+}
+
+/** Give an entity or area exactly one favorite label, or none when `favorite` is null. */
+async function setFavoriteLabel(
   state: HAWebSocketState,
-  section: FavoriteSection,
-  order: number
-): Promise<string> {
-  let prefix: string
-  switch (section) {
-    case 'scene':
-      prefix = FAVORITE_SCENE_PREFIX
-      break
-    case 'room':
-      prefix = FAVORITE_ROOM_PREFIX
-      break
-    case 'entity':
-      prefix = FAVORITE_ENTITY_PREFIX
-      break
-  }
-
-  const paddedOrder = order.toString().padStart(2, '0')
-  const labelName = `${prefix}${paddedOrder}`
-
-  // Check if label already exists
-  for (const [labelId, label] of state.labels) {
-    if (label.name === labelName) {
-      return labelId
-    }
-  }
-
-  // Create new label
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success, result) => {
-      if (success && isHALabel(result)) {
-        state.labels.set(result.label_id, result)
-        resolve(result.label_id)
-      } else {
-        reject(new Error('Failed to create favorite label'))
-      }
-    })
-    send(state, {
-      id: msgId,
-      type: 'config/label_registry/create',
-      name: labelName,
-    })
-  })
+  target: LabelTarget,
+  favorite: { section: FavoriteSection; order: number } | null,
+  silent = false
+): Promise<void> {
+  const labelIds = favorite
+    ? [
+        await ensureLabel(
+          state,
+          `${SECTION_PREFIX[favorite.section]}${favorite.order.toString().padStart(2, '0')}`
+        ),
+      ]
+    : []
+  await updateLabels(
+    state,
+    target,
+    (current) => [
+      ...withoutLabels(state, current, (name) => parseFavoriteLabel(name) !== null),
+      ...labelIds,
+    ],
+    { silent }
+  )
 }
 
 /**
@@ -307,80 +288,18 @@ export async function addEntityToFavorites(
   entityId: string,
   section: FavoriteSection
 ): Promise<void> {
-  const entity = state.entityRegistry.get(entityId)
-  if (!entity) return
-
-  // Check if already a favorite
-  const existingFavorite = getEntityFavoriteInfo(state, entityId)
-  if (existingFavorite) return
-
-  // Get next order number and create/get label
+  if (!state.entityRegistry.has(entityId) || getEntityFavoriteInfo(state, entityId)) return
   const order = getNextOrder(state, section)
-  const labelId = await ensureFavoriteLabel(state, section, order)
-
-  // Get existing labels
-  const existingLabels = entity.labels || []
-  const newLabels = [...existingLabels, labelId]
-
-  // Update entity with new labels
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success) => {
-      if (success) {
-        entity.labels = newLabels
-        notifyRegistryHandlers(state)
-        resolve()
-      } else {
-        reject(new Error('Failed to add entity to favorites'))
-      }
-    })
-    send(state, {
-      id: msgId,
-      type: 'config/entity_registry/update',
-      entity_id: entityId,
-      labels: newLabels,
-    })
-  })
+  await setFavoriteLabel(state, { kind: 'entity', id: entityId }, { section, order })
 }
 
 /**
  * Add an area to favorites.
  */
 export async function addAreaToFavorites(state: HAWebSocketState, areaId: string): Promise<void> {
-  const area = state.areaRegistry.get(areaId)
-  if (!area) return
-
-  // Check if already a favorite
-  const existingFavorite = getAreaFavoriteInfo(state, areaId)
-  if (existingFavorite) return
-
-  // Get next order number and create/get label
+  if (!state.areaRegistry.has(areaId) || getAreaFavoriteInfo(state, areaId)) return
   const order = getNextOrder(state, 'room')
-  const labelId = await ensureFavoriteLabel(state, 'room', order)
-
-  // Get existing labels
-  const existingLabels = area.labels || []
-  const newLabels = [...existingLabels, labelId]
-
-  // Update area with new labels
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success) => {
-      if (success) {
-        area.labels = newLabels
-        notifyRegistryHandlers(state)
-        resolve()
-      } else {
-        reject(new Error('Failed to add area to favorites'))
-      }
-    })
-    send(state, {
-      id: msgId,
-      type: 'config/area_registry/update',
-      area_id: areaId,
-      labels: newLabels,
-    })
-  })
+  await setFavoriteLabel(state, { kind: 'area', id: areaId }, { section: 'room', order })
 }
 
 /**
@@ -390,33 +309,8 @@ export async function removeEntityFromFavorites(
   state: HAWebSocketState,
   entityId: string
 ): Promise<void> {
-  const entity = state.entityRegistry.get(entityId)
-  if (!entity) return
-
-  const favoriteInfo = getEntityFavoriteInfo(state, entityId)
-  if (!favoriteInfo) return
-
-  // Remove the favorite label
-  const newLabels = (entity.labels || []).filter((id) => id !== favoriteInfo.labelId)
-
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success) => {
-      if (success) {
-        entity.labels = newLabels
-        notifyRegistryHandlers(state)
-        resolve()
-      } else {
-        reject(new Error('Failed to remove entity from favorites'))
-      }
-    })
-    send(state, {
-      id: msgId,
-      type: 'config/entity_registry/update',
-      entity_id: entityId,
-      labels: newLabels,
-    })
-  })
+  if (!getEntityFavoriteInfo(state, entityId)) return
+  await setFavoriteLabel(state, { kind: 'entity', id: entityId }, null)
 }
 
 /**
@@ -426,78 +320,8 @@ export async function removeAreaFromFavorites(
   state: HAWebSocketState,
   areaId: string
 ): Promise<void> {
-  const area = state.areaRegistry.get(areaId)
-  if (!area) return
-
-  const favoriteInfo = getAreaFavoriteInfo(state, areaId)
-  if (!favoriteInfo) return
-
-  // Remove the favorite label
-  const newLabels = (area.labels || []).filter((id) => id !== favoriteInfo.labelId)
-
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success) => {
-      if (success) {
-        area.labels = newLabels
-        notifyRegistryHandlers(state)
-        resolve()
-      } else {
-        reject(new Error('Failed to remove area from favorites'))
-      }
-    })
-    send(state, {
-      id: msgId,
-      type: 'config/area_registry/update',
-      area_id: areaId,
-      labels: newLabels,
-    })
-  })
-}
-
-/**
- * Update the order of a favorited entity (internal, optionally skip notification).
- */
-async function updateEntityFavoriteOrderInternal(
-  state: HAWebSocketState,
-  entityId: string,
-  newOrder: number,
-  skipNotify: boolean
-): Promise<void> {
-  const entity = state.entityRegistry.get(entityId)
-  if (!entity) return
-
-  const favoriteInfo = getEntityFavoriteInfo(state, entityId)
-  if (!favoriteInfo) return
-
-  // Remove old favorite label and add new one with updated order
-  const newLabelId = await ensureFavoriteLabel(state, favoriteInfo.section, newOrder)
-
-  // Replace the label
-  const newLabels = (entity.labels || [])
-    .filter((id) => id !== favoriteInfo.labelId)
-    .concat(newLabelId)
-
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success) => {
-      if (success) {
-        entity.labels = newLabels
-        if (!skipNotify) {
-          notifyRegistryHandlers(state)
-        }
-        resolve()
-      } else {
-        reject(new Error('Failed to update entity favorite order'))
-      }
-    })
-    send(state, {
-      id: msgId,
-      type: 'config/entity_registry/update',
-      entity_id: entityId,
-      labels: newLabels,
-    })
-  })
+  if (!getAreaFavoriteInfo(state, areaId)) return
+  await setFavoriteLabel(state, { kind: 'area', id: areaId }, null)
 }
 
 /**
@@ -506,9 +330,13 @@ async function updateEntityFavoriteOrderInternal(
 export async function updateEntityFavoriteOrder(
   state: HAWebSocketState,
   entityId: string,
-  newOrder: number
+  order: number,
+  silent = false
 ): Promise<void> {
-  return updateEntityFavoriteOrderInternal(state, entityId, newOrder, false)
+  const favorite = getEntityFavoriteInfo(state, entityId)
+  if (!favorite) return
+  const { section } = favorite
+  await setFavoriteLabel(state, { kind: 'entity', id: entityId }, { section, order }, silent)
 }
 
 /**
@@ -519,56 +347,9 @@ export async function updateEntityFavoriteOrderBatch(
   updates: { entityId: string; order: number }[]
 ): Promise<void> {
   await Promise.all(
-    updates.map(({ entityId, order }) =>
-      updateEntityFavoriteOrderInternal(state, entityId, order, true)
-    )
+    updates.map(({ entityId, order }) => updateEntityFavoriteOrder(state, entityId, order, true))
   )
   notifyRegistryHandlers(state)
-}
-
-/**
- * Update the order of a favorited area (internal, optionally skip notification).
- */
-async function updateAreaFavoriteOrderInternal(
-  state: HAWebSocketState,
-  areaId: string,
-  newOrder: number,
-  skipNotify: boolean
-): Promise<void> {
-  const area = state.areaRegistry.get(areaId)
-  if (!area) return
-
-  const favoriteInfo = getAreaFavoriteInfo(state, areaId)
-  if (!favoriteInfo) return
-
-  // Remove old favorite label and add new one with updated order
-  const newLabelId = await ensureFavoriteLabel(state, 'room', newOrder)
-
-  // Replace the label
-  const newLabels = (area.labels || [])
-    .filter((id) => id !== favoriteInfo.labelId)
-    .concat(newLabelId)
-
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success) => {
-      if (success) {
-        area.labels = newLabels
-        if (!skipNotify) {
-          notifyRegistryHandlers(state)
-        }
-        resolve()
-      } else {
-        reject(new Error('Failed to update area favorite order'))
-      }
-    })
-    send(state, {
-      id: msgId,
-      type: 'config/area_registry/update',
-      area_id: areaId,
-      labels: newLabels,
-    })
-  })
 }
 
 /**
@@ -577,9 +358,11 @@ async function updateAreaFavoriteOrderInternal(
 export async function updateAreaFavoriteOrder(
   state: HAWebSocketState,
   areaId: string,
-  newOrder: number
+  order: number,
+  silent = false
 ): Promise<void> {
-  return updateAreaFavoriteOrderInternal(state, areaId, newOrder, false)
+  if (!getAreaFavoriteInfo(state, areaId)) return
+  await setFavoriteLabel(state, { kind: 'area', id: areaId }, { section: 'room', order }, silent)
 }
 
 /**
@@ -590,7 +373,7 @@ export async function updateAreaFavoriteOrderBatch(
   updates: { areaId: string; order: number }[]
 ): Promise<void> {
   await Promise.all(
-    updates.map(({ areaId, order }) => updateAreaFavoriteOrderInternal(state, areaId, order, true))
+    updates.map(({ areaId, order }) => updateAreaFavoriteOrder(state, areaId, order, true))
   )
   notifyRegistryHandlers(state)
 }

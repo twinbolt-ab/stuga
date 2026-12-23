@@ -2,12 +2,12 @@ import { useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { App } from '@capacitor/app'
 import { getValidAccessToken, isUsingOAuth } from '../ha-oauth'
-import { isConnected, configure, connect, updateToken } from '../ha-websocket'
+import { isConnected, configure, connect, updateToken, checkConnection } from '../ha-websocket'
 import { logger } from '../logger'
 
 /**
  * Hook to handle app lifecycle events on native platforms
- * - Refreshes OAuth tokens when app resumes from background
+ * - On resume, refreshes the OAuth token and replaces the socket if it died in the background
  */
 export function useDeepLinks() {
   const navigate = useNavigate()
@@ -21,9 +21,12 @@ export function useDeepLinks() {
     const handleAppResume = async () => {
       logger.debug('App', 'Resumed from background')
 
-      // Only handle OAuth - long-lived tokens don't expire
+      // Long-lived tokens don't expire, so only the socket needs checking
       const usingOAuth = await isUsingOAuth()
-      if (!usingOAuth) return
+      if (!usingOAuth) {
+        checkConnection()
+        return
+      }
 
       // Check if token needs refresh (this handles refresh automatically)
       const result = await getValidAccessToken()
@@ -44,8 +47,10 @@ export function useDeepLinks() {
         // Token refresh failed permanently - redirect to setup
         logger.debug('App', 'Auth error on resume, redirecting to setup')
         void navigate('/setup', { replace: true })
+        return
       }
       // For network-error, we keep credentials and let normal reconnect handle it
+      checkConnection()
     }
 
     // Add listener for app state changes (resume from background)

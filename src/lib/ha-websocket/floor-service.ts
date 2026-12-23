@@ -1,8 +1,8 @@
 import type { HAFloor } from '@/types/ha'
 import { isHAFloor } from '@/types/ha'
 import type { HAWebSocketState } from './types'
-import { send, getNextMessageId } from './connection'
-import { registerCallback, notifyRegistryHandlers } from './message-router'
+import { notifyRegistryHandlers } from './message-router'
+import { request } from './request'
 import { DEFAULT_ORDER, ORDER_GAP } from '@/lib/constants'
 import { logger } from '@/lib/logger'
 
@@ -25,41 +25,23 @@ export async function updateFloor(
   floorId: string,
   updates: { name?: string; icon?: string | null }
 ): Promise<void> {
-  const floor = state.floors.get(floorId)
-  if (!floor) throw new Error('Floor not found')
+  if (!state.floors.has(floorId)) throw new Error('Floor not found')
 
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success, result) => {
-      if (success) {
-        // Update local registry - merge our updates with existing floor
-        const updatedFloor: HAFloor = {
-          ...floor,
-          ...((result as Partial<HAFloor>) || {}),
-        }
-        // Explicitly apply our updates in case they're not in the result
-        if (updates.name !== undefined) updatedFloor.name = updates.name
-        if (updates.icon !== undefined) updatedFloor.icon = updates.icon || undefined
-
-        state.floors.set(floorId, updatedFloor)
-        notifyRegistryHandlers(state)
-        resolve()
-      } else {
-        reject(new Error('Failed to update floor'))
-      }
-    })
-
-    const payload: Record<string, unknown> = {
-      id: msgId,
-      type: 'config/floor_registry/update',
-      floor_id: floorId,
-    }
-
-    if (updates.name !== undefined) payload.name = updates.name
-    if (updates.icon !== undefined) payload.icon = updates.icon
-
-    send(state, payload)
+  const result = await request<Partial<HAFloor> | null>(state, {
+    type: 'config/floor_registry/update',
+    floor_id: floorId,
+    ...updates,
   })
+
+  const floor = state.floors.get(floorId)
+  if (!floor) return // Deleted elsewhere in the meantime
+
+  const updatedFloor: HAFloor = { ...floor, ...result }
+  // Explicitly apply our updates in case they're not in the result
+  if (updates.name !== undefined) updatedFloor.name = updates.name
+  if (updates.icon !== undefined) updatedFloor.icon = updates.icon || undefined
+  state.floors.set(floorId, updatedFloor)
+  notifyRegistryHandlers(state)
 }
 
 /** Updates HA's built-in level field to persist floor ordering. */
@@ -68,72 +50,23 @@ export async function setFloorOrder(
   floorId: string,
   order: number
 ): Promise<void> {
-  const floor = state.floors.get(floorId)
-  if (!floor) return
-
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success, _result, error) => {
-      if (success) {
-        // Update local registry
-        floor.level = order
-        notifyRegistryHandlers(state)
-        resolve()
-      } else {
-        reject(new Error(`Failed to update floor level: ${error?.message || 'Unknown error'}`))
-      }
-    })
-    send(state, {
-      id: msgId,
-      type: 'config/floor_registry/update',
-      floor_id: floorId,
-      level: order,
-    })
-  })
+  await setFloorOrderSilent(state, floorId, order)
+  notifyRegistryHandlers(state)
 }
 
 export async function createFloor(state: HAWebSocketState, name: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success, result) => {
-      if (success && isHAFloor(result)) {
-        // Add to local registry
-        state.floors.set(result.floor_id, result)
-        notifyRegistryHandlers(state)
-        resolve(result.floor_id)
-      } else {
-        reject(new Error('Failed to create floor'))
-      }
-    })
+  const floor = await request(state, { type: 'config/floor_registry/create', name })
+  if (!isHAFloor(floor)) throw new Error('Failed to create floor')
 
-    send(state, {
-      id: msgId,
-      type: 'config/floor_registry/create',
-      name,
-    })
-  })
+  state.floors.set(floor.floor_id, floor)
+  notifyRegistryHandlers(state)
+  return floor.floor_id
 }
 
 export async function deleteFloor(state: HAWebSocketState, floorId: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success, _result, error) => {
-      if (success) {
-        // Remove from local registry
-        state.floors.delete(floorId)
-        notifyRegistryHandlers(state)
-        resolve()
-      } else {
-        reject(new Error(`Failed to delete floor: ${error?.message || 'Unknown error'}`))
-      }
-    })
-
-    send(state, {
-      id: msgId,
-      type: 'config/floor_registry/delete',
-      floor_id: floorId,
-    })
-  })
+  await request(state, { type: 'config/floor_registry/delete', floor_id: floorId })
+  state.floors.delete(floorId)
+  notifyRegistryHandlers(state)
 }
 
 /**
@@ -145,27 +78,15 @@ async function setFloorOrderSilent(
   floorId: string,
   order: number
 ): Promise<void> {
-  const floor = state.floors.get(floorId)
-  if (!floor) return
+  if (!state.floors.has(floorId)) return
 
-  return new Promise((resolve, reject) => {
-    const msgId = getNextMessageId(state)
-    registerCallback(state, msgId, (success, _result, error) => {
-      if (success) {
-        // Update local registry but DON'T notify handlers yet
-        floor.level = order
-        resolve()
-      } else {
-        reject(new Error(`Failed to update floor level: ${error?.message || 'Unknown error'}`))
-      }
-    })
-    send(state, {
-      id: msgId,
-      type: 'config/floor_registry/update',
-      floor_id: floorId,
-      level: order,
-    })
+  await request(state, {
+    type: 'config/floor_registry/update',
+    floor_id: floorId,
+    level: order,
   })
+  const floor = state.floors.get(floorId)
+  if (floor) floor.level = order
 }
 
 /**

@@ -39,6 +39,8 @@ import {
 } from '@/lib/ha-websocket'
 import { ORDER_GAP, FAVORITES_FLOOR_ID } from '@/lib/constants'
 import { t } from '@/lib/i18n'
+import { logger } from '@/lib/logger'
+import { useToast } from '@/providers/ToastProvider'
 import type { HAEntity, HAFloor, RoomWithDevices } from '@/types/ha'
 import * as orderStorage from '@/lib/services/order-storage'
 
@@ -51,6 +53,7 @@ function DashboardContent() {
   const { setAreaOrder } = useRoomOrder()
   const { activeMockScenario } = useDevMode()
   const { customOrderEnabled } = useSettings()
+  const { showError } = useToast()
 
   // Data is ready when we've received data (live or cached) or in demo mode
   const _isDataReady = hasReceivedData || activeMockScenario !== 'none'
@@ -105,7 +108,10 @@ function DashboardContent() {
 
   // State for connection error modal and settings
   const [connectionErrorDismissed, setConnectionErrorDismissed] = useState(false)
-  const showConnectionError = !!connectionError && !hasReceivedData && !connectionErrorDismissed
+  // Rejected credentials stop the reconnect loop, so always show them, even over cached data
+  const showConnectionError =
+    !!connectionError &&
+    (connectionError.errorType === 'auth' || (!hasReceivedData && !connectionErrorDismissed))
   const [showConnectionSettings, setShowConnectionSettings] = useState(false)
 
   // Migrate room order from HA labels to localStorage on first connection
@@ -197,8 +203,9 @@ function DashboardContent() {
 
   const handleOpenConnectionSettings = useCallback(() => {
     setConnectionErrorDismissed(true)
+    clearConnectionError()
     setShowConnectionSettings(true)
-  }, [])
+  }, [clearConnectionError])
 
   // Handler when a new floor is created
   const handleFloorCreated = useCallback(
@@ -319,19 +326,25 @@ function DashboardContent() {
 
   // Save room/floor order to HA before exiting edit mode
   const handleExitEditMode = useCallback(async () => {
-    if (isRoomEditMode && orderedRooms.length > 0) {
-      const updates = orderedRooms
-        .map((room, idx) => ({ areaId: room.areaId, order: (idx + 1) * ORDER_GAP }))
-        .filter((item) => item.areaId)
+    try {
+      if (isRoomEditMode && orderedRooms.length > 0) {
+        const updates = orderedRooms
+          .map((room, idx) => ({ areaId: room.areaId, order: (idx + 1) * ORDER_GAP }))
+          .filter((item) => item.areaId)
 
-      await Promise.all(updates.map(({ areaId, order }) => setAreaOrder(areaId!, order)))
+        await Promise.all(updates.map(({ areaId, order }) => setAreaOrder(areaId!, order)))
+      }
+
+      if (isFloorEditMode && orderedFloors.length > 0) {
+        await saveFloorOrderBatch(orderedFloors, floors)
+      }
+    } catch (error) {
+      logger.error('Dashboard', 'Failed to save order:', error)
+      showError(t.errors.saveFailed)
+    } finally {
+      // Leave edit mode even if saving fails (e.g. offline), so the user is never stuck in it
+      exitEditMode()
     }
-
-    if (isFloorEditMode && orderedFloors.length > 0) {
-      await saveFloorOrderBatch(orderedFloors, floors)
-    }
-
-    exitEditMode()
   }, [
     isRoomEditMode,
     isFloorEditMode,
@@ -340,6 +353,7 @@ function DashboardContent() {
     floors,
     exitEditMode,
     setAreaOrder,
+    showError,
   ])
 
   // Callback for RoomCard long-press to enter edit mode with room selected
