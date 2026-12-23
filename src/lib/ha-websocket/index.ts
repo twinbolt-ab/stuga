@@ -34,6 +34,7 @@ import * as labelSvc from './label-service'
 import * as favoritesSvc from './favorites-service'
 import * as coverSvc from './cover-service'
 import { logger } from '@/lib/logger'
+import { PING_TIMEOUT } from '@/lib/constants'
 import { getConnectionType } from '@/lib/crashlytics'
 import { logConnectionSuccess, logConnectionFailure } from '@/lib/analytics'
 
@@ -95,6 +96,10 @@ function handleMessage(message: WebSocketMessage): void {
       }
       break
 
+    case 'pong':
+      if (message.id) router.handlePendingCallback(state, message.id, true)
+      break
+
     case 'event':
       if (message.event?.event_type === 'state_changed') {
         const { entity_id, new_state } = message.event.data
@@ -106,6 +111,11 @@ function handleMessage(message: WebSocketMessage): void {
   }
 }
 
+state.slowRequestHandler = () => {
+  // While a large load is arriving, a late answer says nothing about the connection
+  if (state.pendingLoads === 0) conn.checkConnection(state, handleMessage, PING_TIMEOUT)
+}
+
 // Connection
 export const configure = (url: string, token: string, useOAuth = false) => {
   conn.configure(state, url, token, useOAuth)
@@ -115,6 +125,10 @@ export const connect = () => {
 }
 export const disconnect = () => {
   conn.disconnect(state)
+}
+/** Call when the app returns to the foreground. */
+export const checkConnection = () => {
+  conn.checkConnection(state, handleMessage)
 }
 export const isConnected = () => conn.isConnected(state)
 export const getUrl = () => state.url

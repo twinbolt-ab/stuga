@@ -224,6 +224,51 @@ describe('connection', () => {
     })
   })
 
+  it('replaces a socket that died silently when the app resumes', async () => {
+    await connect()
+    ha.socket.dead = true
+    ws.checkConnection()
+    await settle(10100)
+    expect(ha.sockets).toHaveLength(2)
+    expect(ws.isConnected()).toBe(true)
+  })
+
+  it('keeps a healthy socket when the app resumes', async () => {
+    await connect()
+    ws.checkConnection()
+    await settle(60000)
+    expect(ha.sockets).toHaveLength(1)
+  })
+
+  it('does not reconnect on resume after the token was rejected', async () => {
+    ha.acceptsToken = false
+    await connect()
+    ws.checkConnection()
+    await settle(60000)
+    expect(ha.count('auth')).toBe(1)
+  })
+
+  it('fails a save within 10 seconds when the socket died silently', async () => {
+    await connect()
+    ha.socket.dead = true
+    const result = expect(ws.updateEntity('light.a', { area_id: 'hall' })).rejects.toMatchObject({
+      code: 'disconnected',
+    })
+    await settle(10100)
+    await result
+    expect(ws.isConnected()).toBe(true)
+  })
+
+  it('keeps waiting for a slow command while the connection is alive', async () => {
+    await connect()
+    ha.silent.add('call_service')
+    const done = vi.fn()
+    void ws.callService('script', 'turn_on').then(done)
+    await settle(25000)
+    expect(done).not.toHaveBeenCalled()
+    expect(ha.sockets).toHaveLength(1)
+  })
+
   it('does not mix two homes when the server changes', async () => {
     await connect()
     ws.disconnect()

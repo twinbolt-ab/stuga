@@ -1,5 +1,6 @@
 import type { HAWebSocketState } from './types'
 import { registerCallback } from './message-router'
+import { SLOW_REQUEST_DELAY } from '@/lib/constants'
 
 /** A Home Assistant command that failed, was refused, or never reached the server. */
 export class HARequestError extends Error {
@@ -16,7 +17,8 @@ export class HARequestError extends Error {
  * Send a command and wait for its result.
  *
  * Rejects at once when there is no authenticated connection, and as soon as the
- * socket closes, so callers never sit out the full timeout while offline.
+ * socket closes. A slow answer triggers a connection check, so a dead socket is noticed
+ * long before the timeout, while a command that is merely slow may keep running.
  */
 export function request<T = unknown>(
   state: HAWebSocketState,
@@ -32,10 +34,14 @@ export function request<T = unknown>(
 
     // Home Assistant requires increasing ids, so take the id and send in one step
     const id = state.messageId++
+    const slowTimer = setTimeout(() => {
+      state.slowRequestHandler?.()
+    }, SLOW_REQUEST_DELAY)
     registerCallback(
       state,
       id,
       (success, result, error) => {
+        clearTimeout(slowTimer)
         if (success) {
           resolve(result as T)
         } else {

@@ -47,6 +47,14 @@ export const LONG_PRESS_DURATION = 500
 // WebSocket reconnect delay (ms)
 export const RECONNECT_DELAY = 5000
 
+// A command unanswered for this long triggers a check that the connection is alive (ms)
+export const SLOW_REQUEST_DELAY = 5000
+
+// How long to wait for an answer to that check (ms). On resume the socket may still be
+// waking up, or a large load may be under way, so allow more time.
+export const PING_TIMEOUT = 5000
+export const RESUME_PING_TIMEOUT = 10000
+
 // How long to collect registry change events before reloading that registry (ms)
 export const REGISTRY_RELOAD_DELAY = 500
 

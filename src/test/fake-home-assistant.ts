@@ -77,7 +77,11 @@ export class FakeHomeAssistant {
       socket.receive({ type: this.acceptsToken ? 'auth_ok' : 'auth_invalid' })
       return
     }
-    if (this.silent.has(message.type)) return
+    if (socket.dead || this.silent.has(message.type)) return
+    if (message.type === 'ping') {
+      socket.receive({ id: message.id, type: 'pong' })
+      return
+    }
 
     const failure = this.failures.get(message.type)
     if (failure) {
@@ -162,6 +166,8 @@ class FakeSocket {
   static CLOSED = 3
 
   readyState = FakeSocket.CONNECTING
+  /** The network is gone but nobody has noticed: still open, never answers */
+  dead = false
   subscriptions = new Set<string>()
   onopen: (() => void) | null = null
   onclose: (() => void) | null = null

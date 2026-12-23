@@ -42,6 +42,7 @@ HA has no compare-and-set, so an edit made elsewhere between our read and write 
 ## Connection lifecycle
 
 - An unexpected close fails pending requests immediately and reconnects after `RECONNECT_DELAY`.
+- A socket can die without a close event (phone asleep). `checkConnection()` pings and replaces it; it runs on app resume and when a command goes unanswered for `SLOW_REQUEST_DELAY`.
 - `disconnect()` stays disconnected. `state.connectionId` makes late events from old sockets harmless.
 - Rejected credentials stop the loop (`handleAuthRejected`) and surface an `auth` diagnostic. Never retry them automatically: HA can ban the IP.
 - `configure()` with a different URL clears all cached data.

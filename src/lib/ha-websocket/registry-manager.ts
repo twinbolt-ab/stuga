@@ -18,12 +18,18 @@ function replaceAll<T>(map: Map<string, T>, items: T[], getId: (item: T) => stri
   for (const item of items) map.set(getId(item), item)
 }
 
+/** Request something large, marking the connection as busy until it has arrived. */
+async function requestLoad<T>(state: HAWebSocketState, type: string): Promise<T> {
+  state.pendingLoads++
+  try {
+    return await request<T>(state, { type }, LOAD_TIMEOUT)
+  } finally {
+    state.pendingLoads--
+  }
+}
+
 async function loadRegistry(state: HAWebSocketState, kind: RegistryKind): Promise<void> {
-  const items = await request<unknown[]>(
-    state,
-    { type: `config/${kind}_registry/list` },
-    LOAD_TIMEOUT
-  )
+  const items = await requestLoad<unknown[]>(state, `config/${kind}_registry/list`)
 
   switch (kind) {
     case 'label':
@@ -52,12 +58,12 @@ async function loadRegistry(state: HAWebSocketState, kind: RegistryKind): Promis
 }
 
 async function loadConfig(state: HAWebSocketState): Promise<void> {
-  state.config = await request<HAConfig>(state, { type: 'get_config' }, LOAD_TIMEOUT)
+  state.config = await requestLoad<HAConfig>(state, 'get_config')
   logger.debug('HA WS', 'Loaded config, temperature unit:', state.config.unit_system?.temperature)
 }
 
 async function loadStates(state: HAWebSocketState): Promise<void> {
-  const entities = await request<HAEntity[]>(state, { type: 'get_states' }, LOAD_TIMEOUT)
+  const entities = await requestLoad<HAEntity[]>(state, 'get_states')
   replaceAll(state.entities, entities, (entity) => entity.entity_id)
   applyAreasToEntities(state)
   notifyMessageHandlers(state)

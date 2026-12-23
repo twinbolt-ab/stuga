@@ -1,11 +1,12 @@
 import type { WebSocketMessage } from '@/types/ha'
 import type { HAWebSocketState } from './types'
-import { RECONNECT_DELAY } from '@/lib/constants'
+import { RECONNECT_DELAY, RESUME_PING_TIMEOUT } from '@/lib/constants'
 import { getValidAccessToken } from '@/lib/ha-oauth'
 import { logger } from '@/lib/logger'
 import {
   notifyConnectionHandlers,
   clearPendingCallbacks,
+  registerCallback,
   notifyConnectionErrorHandlers,
   notifyMessageHandlers,
   notifyRegistryHandlers,
@@ -49,6 +50,7 @@ export function connect(state: HAWebSocketState, onMessage: MessageCallback): vo
   if (readyState === WebSocket.OPEN || readyState === WebSocket.CONNECTING) return
 
   clearReconnectTimeout(state)
+  state.wantsConnection = true
   const connectionId = ++state.connectionId
   const isCurrent = () => state.connectionId === connectionId
 
@@ -62,6 +64,7 @@ export function connect(state: HAWebSocketState, onMessage: MessageCallback): vo
 
     socket.onmessage = (event) => {
       if (!isCurrent()) return
+      state.lastMessageAt = Date.now()
       onMessage(JSON.parse(event.data as string) as WebSocketMessage)
     }
 
@@ -130,11 +133,54 @@ async function handleConnectionFailure(
 
 /** Close the connection and stay disconnected until connect() is called again. */
 export function disconnect(state: HAWebSocketState): void {
+  state.wantsConnection = false
   clearReconnectTimeout(state)
+  abandonSocket(state)
+}
+
+function abandonSocket(state: HAWebSocketState): void {
   state.connectionId++
   const socket = state.ws
   endSession(state)
   socket?.close()
+}
+
+/**
+ * Make sure the connection really works, and replace it if not.
+ *
+ * A socket can die without a close event, typically while a phone sleeps, and then looks
+ * open until the OS gives up minutes later. Does nothing after disconnect().
+ */
+export function checkConnection(
+  state: HAWebSocketState,
+  onMessage: MessageCallback,
+  timeoutMs = RESUME_PING_TIMEOUT
+): void {
+  if (!state.wantsConnection || state.isPinging) return
+  if (!state.isAuthenticated || state.ws?.readyState !== WebSocket.OPEN) {
+    connect(state, onMessage) // Skips the reconnect delay; no-op if already connecting
+    return
+  }
+
+  const { connectionId } = state
+  const sentAt = Date.now()
+  const id = state.messageId++
+  state.isPinging = true
+  registerCallback(
+    state,
+    id,
+    (success) => {
+      state.isPinging = false
+      // Any message since the ping proves the socket is alive
+      if (success || state.connectionId !== connectionId || state.lastMessageAt > sentAt) return
+      if (!state.isAuthenticated) return // Closed normally, which reconnects by itself
+      logger.warn('HA WS', 'Connection stopped responding, reconnecting')
+      abandonSocket(state)
+      connect(state, onMessage)
+    },
+    timeoutMs
+  )
+  state.ws.send(JSON.stringify({ id, type: 'ping' }))
 }
 
 /**

@@ -57,6 +57,14 @@ export interface HAWebSocketState {
   reconnectTimeout: NodeJS.Timeout | null
   /** Bumped on every connect and disconnect, so events from an old socket can be ignored */
   connectionId: number
+  /** True from connect() until disconnect(), including while waiting to reconnect */
+  wantsConnection: boolean
+  lastMessageAt: number
+  isPinging: boolean
+  /** Large registry and state loads in progress; other answers queue up behind them */
+  pendingLoads: number
+  /** Called when a command has gone unanswered for a while */
+  slowRequestHandler: (() => void) | null
   isInitialConnection: boolean
   lastDiagnostic: DiagnosticResult | null
 
@@ -99,6 +107,11 @@ export function createInitialState(): HAWebSocketState {
     isAuthenticated: false,
     reconnectTimeout: null,
     connectionId: 0,
+    wantsConnection: false,
+    lastMessageAt: 0,
+    isPinging: false,
+    pendingLoads: 0,
+    slowRequestHandler: null,
     isInitialConnection: true,
     lastDiagnostic: null,
 
